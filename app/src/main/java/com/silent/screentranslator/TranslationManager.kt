@@ -36,7 +36,7 @@ class TranslationManager {
     private var currentTarget: String = ""
     private var modelReady: Boolean = false
 
-    private val cache = LruCache<String, String>(600)
+    private val cache = LruCache<String, String>(800)
 
     @Synchronized
     fun configure(sourceLang: String, targetLang: String) {
@@ -121,17 +121,14 @@ class TranslationManager {
             }
         }
 
-        // Skip numbers, timestamps, icons, punctuation-only strings
         if (letterCount < 2) return false
 
-        // If translating to Russian, skip text that is already predominantly Cyrillic
         if (currentTarget == TranslateLanguage.RUSSIAN &&
             cyrillicCount.toFloat() / letterCount > 0.65f
         ) {
             return false
         }
 
-        // If source is Japanese/Chinese/Korean, avoid re-translating pure ASCII badges if unnecessary
         if ((currentSource == TranslateLanguage.JAPANESE ||
                 currentSource == TranslateLanguage.CHINESE ||
                 currentSource == TranslateLanguage.KOREAN) &&
@@ -144,7 +141,7 @@ class TranslationManager {
     }
 
     suspend fun translate(text: String): String? {
-        val trimmed = text.trim()
+        val trimmed = text.replace(Regex("\\s+"), " ").trim()
         if (!shouldTranslate(trimmed)) return null
 
         cache.get(trimmed)?.let { return it }

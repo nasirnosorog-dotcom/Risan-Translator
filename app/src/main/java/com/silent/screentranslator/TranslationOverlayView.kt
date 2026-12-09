@@ -26,9 +26,9 @@ class TranslationOverlayView(context: Context) : View(context) {
     private var opacityPercent: Int = 92
 
     private val density = resources.displayMetrics.density
-    private val cornerRadius = 6f * density
-    private val padH = (4f * density).toInt()
-    private val padV = (2f * density).toInt()
+    private val cornerRadius = 8f * density
+    private val padH = (6f * density).toInt()
+    private val padV = (4f * density).toInt()
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -53,11 +53,11 @@ class TranslationOverlayView(context: Context) : View(context) {
         opacityPercent = opacity.coerceIn(50, 100)
         val alpha = (opacityPercent * 255) / 100
         if (darkTheme) {
-            bgPaint.color = Color.argb(alpha, 18, 21, 28)
-            textPaint.color = Color.rgb(244, 246, 250)
+            bgPaint.color = Color.argb(alpha, 14, 17, 23)
+            textPaint.color = Color.rgb(245, 247, 250)
         } else {
             bgPaint.color = Color.argb(alpha, 248, 250, 252)
-            textPaint.color = Color.rgb(20, 23, 30)
+            textPaint.color = Color.rgb(18, 21, 28)
         }
         invalidate()
     }
@@ -92,9 +92,9 @@ class TranslationOverlayView(context: Context) : View(context) {
 
             val boxW = right - left
             val boxH = bottom - top
-            if (boxW < 24 || boxH < 16) continue
+            if (boxW < 24 || boxH < 14) continue
 
-            val availW = max(boxW - padH * 2, 20)
+            val availW = max(boxW - padH * 2, 24)
             val layout = buildBestFitLayout(block.translatedText, availW, boxH)
 
             val neededH = layout.height + padV * 2
@@ -118,8 +118,8 @@ class TranslationOverlayView(context: Context) : View(context) {
     }
 
     private fun buildBestFitLayout(text: String, availW: Int, targetBoxH: Int): StaticLayout {
-        val maxSp = min(18f, max(11f, (targetBoxH / density) * 0.55f))
-        val minSp = 9.5f
+        val maxSp = min(20f, max(12f, (targetBoxH / density) * 0.62f))
+        val minSp = 10f
 
         var sp = maxSp
         var bestLayout: StaticLayout? = null
@@ -134,11 +134,11 @@ class TranslationOverlayView(context: Context) : View(context) {
                 .obtain(text, 0, text.length, textPaint, availW)
                 .setAlignment(Layout.Alignment.ALIGN_NORMAL)
                 .setIncludePad(false)
-                .setLineSpacing(0f, 1.05f)
+                .setLineSpacing(0f, 1.06f)
                 .build()
 
             bestLayout = layout
-            if (layout.height + padV * 2 <= targetBoxH + (6 * density)) {
+            if (layout.height + padV * 2 <= targetBoxH + (8 * density)) {
                 return layout
             }
             sp -= 1.5f

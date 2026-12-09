@@ -15,7 +15,7 @@
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="Silent Translator"
+            android:text="Silent Translator 2.0"
             android:textColor="@color/text_primary"
             android:textSize="26sp"
             android:textStyle="bold" />
@@ -25,11 +25,57 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
             android:layout_marginBottom="20dp"
-            android:text="Невидимый фоновый переводчик экрана без плавающих кнопок"
+            android:text="Невидимый переводчик для игр, визуальных новелл и приложений"
             android:textColor="@color/text_secondary"
             android:textSize="14sp" />
 
-        <!-- Status & Permissions Card -->
+        <!-- Game & Novel OCR Mode Card -->
+        <com.google.android.material.card.MaterialCardView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="16dp"
+            app:cardBackgroundColor="@color/bg_card"
+            app:cardCornerRadius="16dp"
+            app:strokeColor="@color/accent_game"
+            app:strokeWidth="1.5dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="16dp">
+
+                <TextView
+                    android:id="@+id/tvOcrStatus"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Режим игр и новелл (OCR): Выключен"
+                    android:textColor="@color/status_warn"
+                    android:textSize="16sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text="Распознаёт текст с картинки в играх, Ren'Py новеллах и манге в реальном времени без кнопок на экране."
+                    android:textColor="@color/text_secondary"
+                    android:textSize="13sp" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnToggleOcr"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:backgroundTint="@color/accent_game"
+                    android:text="Запустить перевод игр / новелл (OCR)"
+                    android:textColor="#08120E"
+                    android:textStyle="bold"
+                    app:cornerRadius="12dp" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- Accessibility Status Card -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -58,7 +104,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
-                    android:text="Включите Silent Translator в разделе «Специальные возможности» -> «Скачанные приложения»."
+                    android:text="Нужна для отрисовки прозрачного слоя перевода поверх любого полноэкранного приложения или игры."
                     android:textColor="@color/text_secondary"
                     android:textSize="13sp" />
 
@@ -107,7 +153,7 @@
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="Перевод экрана"
+                        android:text="Перевод обычных приложений"
                         android:textColor="@color/text_primary"
                         android:textSize="16sp"
                         android:textStyle="bold" />
@@ -115,7 +161,7 @@
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="Работает в фоне поверх других приложений"
+                        android:text="Браузер, мессенджеры и меню без захвата экрана"
                         android:textColor="@color/text_secondary"
                         android:textSize="13sp" />
                 </LinearLayout>
@@ -282,13 +328,6 @@
                 </LinearLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="Подсказка для Android 13–15 / HyperOS: если система пишет «Ограниченная настройка», откройте «О приложении» -> три точки (или вниз экрана) -> «Разрешить ограниченные настройки»."
-            android:textColor="@color/text_secondary"
-            android:textSize="12sp" />
 
     </LinearLayout>
 </ScrollView>

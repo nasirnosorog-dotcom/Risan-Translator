@@ -1,9 +1,14 @@
 package com.silent.screentranslator
 
+import android.Manifest
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
@@ -15,6 +20,7 @@ import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.google.android.material.button.MaterialButton
@@ -30,6 +36,8 @@ class MainActivity : AppCompatActivity() {
     private val uiScope = CoroutineScope(Dispatchers.Main + Job())
     private val translationManager = TranslationManager()
 
+    private lateinit var tvOcrStatus: TextView
+    private lateinit var btnToggleOcr: MaterialButton
     private lateinit var tvServiceStatus: TextView
     private lateinit var btnOpenAccessibility: MaterialButton
     private lateinit var btnBattery: MaterialButton
@@ -45,10 +53,33 @@ class MainActivity : AppCompatActivity() {
 
     private var spinnerInitialized = false
 
+    private val mediaProjectionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            val serviceIntent = Intent(this, ScreenCaptureOcrService::class.java).apply {
+                action = ScreenCaptureOcrService.ACTION_START
+                putExtra(ScreenCaptureOcrService.EXTRA_RESULT_CODE, result.resultCode)
+                putExtra(ScreenCaptureOcrService.EXTRA_DATA, result.data)
+            }
+            ContextCompat.startForegroundService(this, serviceIntent)
+            btnToggleOcr.postDelayed({ refreshOcrStatus() }, 350L)
+            Toast.makeText(
+                this,
+                "Режим игр/новелл запущен! Переключайся в игру.",
+                Toast.LENGTH_LONG
+            ).show()
+        } else {
+            Toast.makeText(this, "Захват экрана отменён", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
+        tvOcrStatus = findViewById(R.id.tvOcrStatus)
+        btnToggleOcr = findViewById(R.id.btnToggleOcr)
         tvServiceStatus = findViewById(R.id.tvServiceStatus)
         btnOpenAccessibility = findViewById(R.id.btnOpenAccessibility)
         btnBattery = findViewById(R.id.btnBattery)
@@ -62,12 +93,14 @@ class MainActivity : AppCompatActivity() {
         switchDarkOverlay = findViewById(R.id.switchDarkOverlay)
         switchSkipEditable = findViewById(R.id.switchSkipEditable)
 
+        requestNotificationPermissionIfNeeded()
         setupControls()
     }
 
     override fun onResume() {
         super.onResume()
         refreshServiceStatus()
+        refreshOcrStatus()
         refreshModelStatus()
     }
 
@@ -77,7 +110,40 @@ class MainActivity : AppCompatActivity() {
         translationManager.close()
     }
 
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
+            }
+        }
+    }
+
     private fun setupControls() {
+        btnToggleOcr.setOnClickListener {
+            if (ScreenCaptureOcrService.isRunning) {
+                val stopIntent = Intent(this, ScreenCaptureOcrService::class.java).apply {
+                    action = ScreenCaptureOcrService.ACTION_STOP
+                }
+                startService(stopIntent)
+                btnToggleOcr.postDelayed({ refreshOcrStatus() }, 250L)
+                return@setOnClickListener
+            }
+
+            if (!isAccessibilityServiceEnabled()) {
+                Toast.makeText(
+                    this,
+                    "Сначала включи службу спец. возможностей (кнопка ниже)",
+                    Toast.LENGTH_LONG
+                ).show()
+                return@setOnClickListener
+            }
+
+            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            mediaProjectionLauncher.launch(mpm.createScreenCaptureIntent())
+        }
+
         btnOpenAccessibility.setOnClickListener {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
@@ -110,8 +176,10 @@ class MainActivity : AppCompatActivity() {
 
         val savedSource = Prefs.getSourceLang(this)
         val savedTarget = Prefs.getTargetLang(this)
-        val srcIdx = TranslationManager.SUPPORTED_LANGUAGES.indexOfFirst { it.code == savedSource }.let { if (it >= 0) it else 0 }
-        val tgtIdx = TranslationManager.SUPPORTED_LANGUAGES.indexOfFirst { it.code == savedTarget }.let { if (it >= 0) it else 1 }
+        val srcIdx = TranslationManager.SUPPORTED_LANGUAGES.indexOfFirst { it.code == savedSource }
+            .let { if (it >= 0) it else 0 }
+        val tgtIdx = TranslationManager.SUPPORTED_LANGUAGES.indexOfFirst { it.code == savedTarget }
+            .let { if (it >= 0) it else 1 }
 
         spinnerSource.setSelection(srcIdx, false)
         spinnerTarget.setSelection(tgtIdx, false)
@@ -175,6 +243,18 @@ class MainActivity : AppCompatActivity() {
         switchSkipEditable.isChecked = Prefs.isSkipEditable(this)
         switchSkipEditable.setOnCheckedChangeListener { _, isChecked ->
             Prefs.setSkipEditable(this, isChecked)
+        }
+    }
+
+    private fun refreshOcrStatus() {
+        if (ScreenCaptureOcrService.isRunning) {
+            tvOcrStatus.text = "Режим игр и новелл (OCR): Активен"
+            tvOcrStatus.setTextColor(ContextCompat.getColor(this, R.color.status_ok))
+            btnToggleOcr.text = "Остановить перевод игр / новелл"
+        } else {
+            tvOcrStatus.text = "Режим игр и новелл (OCR): Выключен"
+            tvOcrStatus.setTextColor(ContextCompat.getColor(this, R.color.status_warn))
+            btnToggleOcr.text = "Запустить перевод игр / новелл (OCR)"
         }
     }
 

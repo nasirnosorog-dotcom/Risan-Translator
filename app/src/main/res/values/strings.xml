@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Silent Translator</string>
-    <string name="accessibility_service_description">Считывает текст с экрана и незаметно отображает перевод поверх него без плавающих кнопок и виджетов.</string>
+    <string name="accessibility_service_description">Считывает текст с экрана и незаметно отображает перевод поверх игр, визуальных новелл и приложений без плавающих кнопок.</string>
 </resources>

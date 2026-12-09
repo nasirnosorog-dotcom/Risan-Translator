@@ -18,10 +18,30 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.lang.ref.WeakReference
 
 class ScreenTranslateAccessibilityService :
     AccessibilityService(),
     SharedPreferences.OnSharedPreferenceChangeListener {
+
+    companion object {
+        @Volatile
+        private var instanceRef: WeakReference<ScreenTranslateAccessibilityService>? = null
+
+        fun updateExternalBlocks(blocks: List<TranslatedBlock>) {
+            val svc = instanceRef?.get() ?: return
+            svc.serviceScope.launch {
+                svc.overlayView?.setBlocks(blocks)
+            }
+        }
+
+        fun clearExternalBlocks() {
+            val svc = instanceRef?.get() ?: return
+            svc.serviceScope.launch {
+                svc.overlayView?.clear()
+            }
+        }
+    }
 
     private data class RawTextNode(
         val rect: Rect,
@@ -40,6 +60,7 @@ class ScreenTranslateAccessibilityService :
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        instanceRef = WeakReference(this)
         Prefs.get(this).registerOnSharedPreferenceChangeListener(this)
         reloadPreferences()
         setupOverlayWindow()
@@ -49,9 +70,11 @@ class ScreenTranslateAccessibilityService :
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
 
+        // When OCR Game Mode is running, ScreenCaptureOcrService controls the overlay
+        if (ScreenCaptureOcrService.isRunning) return
+
         val pkg = event.packageName?.toString() ?: ""
         if (pkg == packageName) {
-            // Never draw overlay on top of our own settings UI
             overlayView?.clear()
             return
         }
@@ -61,7 +84,6 @@ class ScreenTranslateAccessibilityService :
             return
         }
 
-        // Clear immediately during fast scrolls so text doesn't lag behind old positions
         if (event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED ||
             event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
         ) {
@@ -77,6 +99,9 @@ class ScreenTranslateAccessibilityService :
 
     override fun onDestroy() {
         super.onDestroy()
+        if (instanceRef?.get() === this) {
+            instanceRef = null
+        }
         Prefs.get(this).unregisterOnSharedPreferenceChangeListener(this)
         scanJob?.cancel()
         serviceScope.cancel()
@@ -86,6 +111,8 @@ class ScreenTranslateAccessibilityService :
 
     override fun onSharedPreferenceChanged(sharedPreferences: SharedPreferences?, key: String?) {
         reloadPreferences()
+        if (ScreenCaptureOcrService.isRunning) return
+
         if (!isEnabledPref) {
             scanJob?.cancel()
             overlayView?.clear()
@@ -157,10 +184,11 @@ class ScreenTranslateAccessibilityService :
     }
 
     private fun scheduleScan(delayMs: Long) {
+        if (ScreenCaptureOcrService.isRunning) return
         scanJob?.cancel()
         scanJob = serviceScope.launch {
             delay(delayMs)
-            if (!isActive || !isEnabledPref) return@launch
+            if (!isActive || !isEnabledPref || ScreenCaptureOcrService.isRunning) return@launch
 
             val root = rootInActiveWindow ?: run {
                 overlayView?.clear()
@@ -191,7 +219,7 @@ class ScreenTranslateAccessibilityService :
                 results
             }
 
-            if (isActive && isEnabledPref) {
+            if (isActive && isEnabledPref && !ScreenCaptureOcrService.isRunning) {
                 overlayView?.setBlocks(translatedBlocks)
             }
         }
@@ -210,7 +238,6 @@ class ScreenTranslateAccessibilityService :
             val childCount = node.childCount
             val text = node.text?.toString()?.trim()
 
-            // Prefer leaf nodes or nodes whose text isn't duplicated by children
             if (!text.isNullOrEmpty() && !(skipEditablePref && node.isEditable)) {
                 val rect = Rect()
                 node.getBoundsInScreen(rect)
