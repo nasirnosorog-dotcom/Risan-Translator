@@ -20,6 +20,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
@@ -54,10 +55,35 @@ class ScreenCaptureOcrService : Service() {
 
         private const val CHANNEL_ID = "silent_ocr_channel"
         private const val NOTIF_ID = 4042
+        private const val MAX_CAPTURE_SIDE = 1600
+        private const val AUTO_SCAN_INTERVAL_MS = 2000L
+        private const val EMPTY_SCAN_INTERVAL_MS = 650L
 
         @Volatile
         var isRunning: Boolean = false
             private set
+
+        @Volatile
+        var onStatusChanged: ((Boolean) -> Unit)? = null
+
+        @Volatile
+        private var ownAppForeground: Boolean = false
+
+        @Volatile
+        private var tapScanDueAtMs: Long = 0L
+
+        @Volatile
+        private var followUpScanDueAtMs: Long = 0L
+
+        fun notifyUserTap() {
+            val now = SystemClock.elapsedRealtime()
+            tapScanDueAtMs = now + 220L
+            followUpScanDueAtMs = now + 950L
+        }
+
+        fun notifyOwnAppForeground(isOwnApp: Boolean) {
+            ownAppForeground = isOwnApp
+        }
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -71,12 +97,17 @@ class ScreenCaptureOcrService : Service() {
     private var textRecognizer: TextRecognizer? = null
     private var recognizerLang: String = ""
 
+    private var realScreenWidth: Int = 0
+    private var realScreenHeight: Int = 0
     private var captureWidth: Int = 0
     private var captureHeight: Int = 0
+    private var captureScale: Float = 1f
     private var screenDensity: Int = 0
 
-    private var lastFrameHash: Long = 0L
-    private var lastTranslatedSignature: String = ""
+    private var lastCleanFrameHash: Long = 0L
+    private var lastSourceSignature: String = ""
+    private var lastScanCompletedAtMs: Long = 0L
+    private var hasDoneInitialScan: Boolean = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -110,19 +141,28 @@ class ScreenCaptureOcrService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
-        isRunning = false
+        updateRunningState(false)
         ocrLoopJob?.cancel()
         serviceScope.cancel()
         releaseProjection()
         textRecognizer?.close()
         translationManager.close()
+        ScreenTranslateAccessibilityService.setOverlayHiddenForCapture(false)
         ScreenTranslateAccessibilityService.clearExternalBlocks()
     }
 
+    private fun updateRunningState(running: Boolean) {
+        isRunning = running
+        Handler(Looper.getMainLooper()).post {
+            onStatusChanged?.invoke(running)
+        }
+    }
+
     private fun stopCaptureAndSelf() {
-        isRunning = false
+        updateRunningState(false)
         ocrLoopJob?.cancel()
         releaseProjection()
+        ScreenTranslateAccessibilityService.setOverlayHiddenForCapture(false)
         ScreenTranslateAccessibilityService.clearExternalBlocks()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -158,7 +198,7 @@ class ScreenCaptureOcrService : Service() {
 
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Silent Translator: Режим игр активен")
-            .setContentText("Автоперевод текста с экрана работает в фоне")
+            .setContentText("Автоперевод текста работает в фоне без самоперевода")
             .setSmallIcon(android.R.drawable.ic_menu_edit)
             .setOngoing(true)
             .setContentIntent(openAppIntent)
@@ -176,17 +216,29 @@ class ScreenCaptureOcrService : Service() {
         }
     }
 
+    private fun getRealScreenSize(): Pair<Int, Int> {
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = wm.maximumWindowMetrics.bounds
+            bounds.width() to bounds.height()
+        } else {
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(metrics)
+            metrics.widthPixels to metrics.heightPixels
+        }
+    }
+
     private fun setupProjection(resultCode: Int, data: Intent) {
         releaseProjection()
 
-        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        val metrics = DisplayMetrics()
-        @Suppress("DEPRECATION")
-        wm.defaultDisplay.getRealMetrics(metrics)
-
-        captureWidth = metrics.widthPixels
-        captureHeight = metrics.heightPixels
-        screenDensity = metrics.densityDpi
+        val (screenW, screenH) = getRealScreenSize()
+        realScreenWidth = screenW
+        realScreenHeight = screenH
+        captureScale = TextFilter.computeCaptureScale(screenW, screenH, MAX_CAPTURE_SIDE)
+        captureWidth = (screenW * captureScale).toInt().coerceAtLeast(1)
+        captureHeight = (screenH * captureScale).toInt().coerceAtLeast(1)
+        screenDensity = resources.displayMetrics.densityDpi
 
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val projection = mpm.getMediaProjection(resultCode, data) ?: return
@@ -202,7 +254,7 @@ class ScreenCaptureOcrService : Service() {
             captureWidth,
             captureHeight,
             PixelFormat.RGBA_8888,
-            2
+            3
         )
         imageReader = reader
 
@@ -217,7 +269,46 @@ class ScreenCaptureOcrService : Service() {
             null
         )
 
-        isRunning = true
+        lastCleanFrameHash = 0L
+        lastSourceSignature = ""
+        hasDoneInitialScan = false
+        updateRunningState(true)
+    }
+
+    private fun ensureDisplayMatchesScreen(): Boolean {
+        val (screenW, screenH) = getRealScreenSize()
+        if (screenW <= 0 || screenH <= 0) return false
+        if (screenW == realScreenWidth && screenH == realScreenHeight) return false
+
+        // Orientation changed (e.g. Portrait app -> Landscape Visual Novel)
+        realScreenWidth = screenW
+        realScreenHeight = screenH
+        captureScale = TextFilter.computeCaptureScale(screenW, screenH, MAX_CAPTURE_SIDE)
+        captureWidth = (screenW * captureScale).toInt().coerceAtLeast(1)
+        captureHeight = (screenH * captureScale).toInt().coerceAtLeast(1)
+
+        val oldReader = imageReader
+        val newReader = ImageReader.newInstance(
+            captureWidth,
+            captureHeight,
+            PixelFormat.RGBA_8888,
+            3
+        )
+        imageReader = newReader
+        try {
+            virtualDisplay?.resize(captureWidth, captureHeight, screenDensity)
+            virtualDisplay?.surface = newReader.surface
+        } catch (_: Exception) {
+        }
+        try {
+            oldReader?.close()
+        } catch (_: Exception) {
+        }
+
+        lastCleanFrameHash = 0L
+        lastSourceSignature = ""
+        ScreenTranslateAccessibilityService.clearExternalBlocks()
+        return true
     }
 
     private fun releaseProjection() {
@@ -265,26 +356,58 @@ class ScreenCaptureOcrService : Service() {
         ocrLoopJob = serviceScope.launch {
             while (isActive && isRunning) {
                 try {
-                    processNextFrame()
+                    val rotated = ensureDisplayMatchesScreen()
+                    if (ownAppForeground) {
+                        if (lastSourceSignature.isNotEmpty()) {
+                            lastSourceSignature = ""
+                            lastCleanFrameHash = 0L
+                            ScreenTranslateAccessibilityService.clearExternalBlocks()
+                        }
+                        delay(300L)
+                        continue
+                    }
+
+                    val now = SystemClock.elapsedRealtime()
+                    val overlayActive = ScreenTranslateAccessibilityService.hasActiveOverlayBlocks()
+                    val autoScanEnabled = Prefs.isAutoScanEnabled(this@ScreenCaptureOcrService)
+
+                    val tapDue = tapScanDueAtMs > 0L && now >= tapScanDueAtMs
+                    val followUpDue = followUpScanDueAtMs > 0L && now >= followUpScanDueAtMs
+                    val periodicDue = when {
+                        !hasDoneInitialScan -> true
+                        rotated -> true
+                        !overlayActive -> (now - lastScanCompletedAtMs) >= EMPTY_SCAN_INTERVAL_MS
+                        autoScanEnabled -> (now - lastScanCompletedAtMs) >= AUTO_SCAN_INTERVAL_MS
+                        else -> false
+                    }
+
+                    if (tapDue) tapScanDueAtMs = 0L
+                    if (followUpDue) followUpScanDueAtMs = 0L
+
+                    if (tapDue || followUpDue || periodicDue) {
+                        processNextCleanFrame(forceRescan = rotated || tapDue)
+                        hasDoneInitialScan = true
+                        lastScanCompletedAtMs = SystemClock.elapsedRealtime()
+                    }
                 } catch (_: Exception) {
                 }
-                delay(750L)
+                delay(120L)
             }
         }
     }
 
-    private suspend fun processNextFrame() {
+    private suspend fun processNextCleanFrame(forceRescan: Boolean) {
         val srcLang = Prefs.getSourceLang(this)
         val tgtLang = Prefs.getTargetLang(this)
         translationManager.configure(srcLang, tgtLang)
 
-        val bitmap = acquireScreenBitmap() ?: return
+        val bitmap = acquireGuaranteedCleanBitmap() ?: return
         try {
             val hash = computeQuickFrameHash(bitmap)
-            if (hash == lastFrameHash) {
+            if (!forceRescan && hash == lastCleanFrameHash && lastSourceSignature.isNotEmpty()) {
                 return
             }
-            lastFrameHash = hash
+            lastCleanFrameHash = hash
 
             val recognizer = getRecognizerFor(srcLang)
             val inputImage = InputImage.fromBitmap(bitmap, 0)
@@ -298,25 +421,35 @@ class ScreenCaptureOcrService : Service() {
                     }
             }
 
+            val invScale = if (captureScale > 0f) 1f / captureScale else 1f
             val candidates = ArrayList<Pair<Rect, String>>()
+
             for (block in visionText.textBlocks) {
-                val rect = block.boundingBox ?: continue
-                val cleanText = block.text.replace("\n", " ").replace(Regex("\\s+"), " ").trim()
-                if (rect.width() < 30 || rect.height() < 16) continue
+                val rawRect = block.boundingBox ?: continue
+                val cleanText = TextFilter.sanitizeOcrText(block.text)
+                val screenRect = Rect(
+                    (rawRect.left * invScale).toInt().coerceIn(0, realScreenWidth),
+                    (rawRect.top * invScale).toInt().coerceIn(0, realScreenHeight),
+                    (rawRect.right * invScale).toInt().coerceIn(0, realScreenWidth),
+                    (rawRect.bottom * invScale).toInt().coerceIn(0, realScreenHeight)
+                )
+                if (screenRect.width() < 32 || screenRect.height() < 16) continue
                 if (!translationManager.shouldTranslate(cleanText)) continue
-                candidates.add(rect to cleanText)
+                candidates.add(screenRect to cleanText)
             }
 
             if (candidates.isEmpty()) {
-                if (lastTranslatedSignature.isNotEmpty()) {
-                    lastTranslatedSignature = ""
+                if (lastSourceSignature.isNotEmpty()) {
+                    lastSourceSignature = ""
                     ScreenTranslateAccessibilityService.clearExternalBlocks()
                 }
                 return
             }
 
-            val signature = candidates.joinToString("|") { "${it.first.left},${it.first.top}:${it.second}" }
-            if (signature == lastTranslatedSignature) {
+            val signature = candidates.joinToString("|") {
+                "${it.first.left / 16},${it.first.top / 16}:${it.second}"
+            }
+            if (!forceRescan && signature == lastSourceSignature) {
                 return
             }
 
@@ -324,27 +457,100 @@ class ScreenCaptureOcrService : Service() {
             for ((rect, rawText) in candidates) {
                 val translated = translationManager.translate(rawText)
                 if (!translated.isNullOrBlank()) {
-                    // Expand bounding box slightly for comfortable Russian text rendering
                     val expandedRect = Rect(
-                        (rect.left - 10).coerceAtLeast(0),
+                        (rect.left - 12).coerceAtLeast(0),
                         (rect.top - 6).coerceAtLeast(0),
-                        (rect.right + 14).coerceAtMost(captureWidth),
-                        (rect.bottom + 8).coerceAtMost(captureHeight)
+                        (rect.right + 22).coerceAtMost(realScreenWidth),
+                        (rect.bottom + 10).coerceAtMost(realScreenHeight)
                     )
                     translatedBlocks.add(TranslatedBlock(expandedRect, translated))
                 }
             }
 
-            lastTranslatedSignature = signature
-            ScreenTranslateAccessibilityService.updateExternalBlocks(translatedBlocks)
+            lastSourceSignature = signature
+            if (translatedBlocks.isNotEmpty()) {
+                ScreenTranslateAccessibilityService.updateExternalBlocks(translatedBlocks)
+            } else {
+                ScreenTranslateAccessibilityService.clearExternalBlocks()
+            }
         } finally {
             bitmap.recycle()
         }
     }
 
-    private fun acquireScreenBitmap(): Bitmap? {
+    private suspend fun acquireGuaranteedCleanBitmap(): Bitmap? {
+        val overlayVisible = ScreenTranslateAccessibilityService.hasActiveOverlayBlocks()
+        if (!overlayVisible) {
+            val bmp = acquireRawBitmap() ?: return null
+            if (hasCanaryPixel(bmp)) {
+                bmp.recycle()
+                return null
+            }
+            return bmp
+        }
+
+        // 1. Drain stale frame BEFORE hiding so we never discard the newly composited clean frame
+        drainImageReader()
+
+        // 2. Hide overlay and wait for UI frame commit
+        ScreenTranslateAccessibilityService.setOverlayHiddenForCaptureAndWait(true)
+        try {
+            delay(35L)
+            for (attempt in 0 until 8) {
+                val bmp = acquireRawBitmap()
+                if (bmp != null) {
+                    if (!hasCanaryPixel(bmp)) {
+                        return bmp
+                    }
+                    // Stale frame still contains our overlay; discard and wait for next VSYNC
+                    bmp.recycle()
+                }
+                delay(25L)
+            }
+            return null
+        } finally {
+            // 3. Immediately restore overlay before OCR/translation runs
+            ScreenTranslateAccessibilityService.setOverlayHiddenForCapture(false)
+        }
+    }
+
+    private fun hasCanaryPixel(bitmap: Bitmap): Boolean {
+        if (bitmap.width <= 0 || bitmap.height <= 0) return false
+        val (screenCx, screenCy) = ScreenTranslateAccessibilityService.getCanaryScreenPoint()
+        val bx = (screenCx * captureScale).toInt().coerceIn(0, bitmap.width - 1)
+        val by = (screenCy * captureScale).toInt().coerceIn(0, bitmap.height - 1)
+
+        val minY = (by - 2).coerceAtLeast(0)
+        val maxY = (by + 2).coerceAtMost(bitmap.height - 1)
+        val minX = (bx - 2).coerceAtLeast(0)
+        val maxX = (bx + 2).coerceAtMost(bitmap.width - 1)
+
+        for (y in minY..maxY) {
+            for (x in minX..maxX) {
+                if (TextFilter.isLikelyCanaryPixel(bitmap.getPixel(x, y))) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun drainImageReader() {
+        val reader = imageReader ?: return
+        try {
+            reader.acquireLatestImage()?.close()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun acquireRawBitmap(): Bitmap? {
         val reader = imageReader ?: return null
-        val image = reader.acquireLatestImage() ?: return null
+        val image = try {
+            reader.acquireLatestImage()
+        } catch (_: Exception) {
+            null
+        } ?: return null
+
         return try {
             val planes = image.planes
             val buffer = planes[0].buffer

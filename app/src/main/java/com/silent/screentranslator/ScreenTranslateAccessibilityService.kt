@@ -1,11 +1,16 @@
 package com.silent.screentranslator
 
 import android.accessibilityservice.AccessibilityService
+import android.annotation.SuppressLint
 import android.content.SharedPreferences
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -17,8 +22,11 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.lang.ref.WeakReference
+import kotlin.coroutines.resume
 
 class ScreenTranslateAccessibilityService :
     AccessibilityService(),
@@ -28,16 +36,58 @@ class ScreenTranslateAccessibilityService :
         @Volatile
         private var instanceRef: WeakReference<ScreenTranslateAccessibilityService>? = null
 
+        @Volatile
+        var isConnected: Boolean = false
+            private set
+
+        private val mainHandler = Handler(Looper.getMainLooper())
+
+        fun hasActiveOverlayBlocks(): Boolean {
+            val svc = instanceRef?.get() ?: return false
+            return svc.overlayView?.hasActiveBlocks() == true
+        }
+
+        fun getCanaryScreenPoint(): Pair<Int, Int> {
+            val svc = instanceRef?.get() ?: return 6 to 6
+            return svc.overlayView?.getCanaryScreenPoint() ?: (6 to 6)
+        }
+
+        fun setOverlayHiddenForCapture(hidden: Boolean) {
+            val svc = instanceRef?.get() ?: return
+            mainHandler.post {
+                svc.overlayView?.setHiddenForCapture(hidden)
+            }
+        }
+
+        suspend fun setOverlayHiddenForCaptureAndWait(hidden: Boolean) {
+            val svc = instanceRef?.get() ?: return
+            withTimeoutOrNull(90L) {
+                suspendCancellableCoroutine<Unit> { cont ->
+                    mainHandler.post {
+                        val view = svc.overlayView
+                        if (view == null) {
+                            if (cont.isActive) cont.resume(Unit)
+                            return@post
+                        }
+                        view.setHiddenForCapture(hidden)
+                        view.postOnAnimation {
+                            if (cont.isActive) cont.resume(Unit)
+                        }
+                    }
+                }
+            }
+        }
+
         fun updateExternalBlocks(blocks: List<TranslatedBlock>) {
             val svc = instanceRef?.get() ?: return
-            svc.serviceScope.launch {
+            mainHandler.post {
                 svc.overlayView?.setBlocks(blocks)
             }
         }
 
         fun clearExternalBlocks() {
             val svc = instanceRef?.get() ?: return
-            svc.serviceScope.launch {
+            mainHandler.post {
                 svc.overlayView?.clear()
             }
         }
@@ -53,6 +103,7 @@ class ScreenTranslateAccessibilityService :
 
     private var windowManager: WindowManager? = null
     private var overlayView: TranslationOverlayView? = null
+    private var touchSensorView: View? = null
     private var scanJob: Job? = null
 
     private var isEnabledPref: Boolean = true
@@ -61,19 +112,33 @@ class ScreenTranslateAccessibilityService :
     override fun onServiceConnected() {
         super.onServiceConnected()
         instanceRef = WeakReference(this)
+        isConnected = true
         Prefs.get(this).registerOnSharedPreferenceChangeListener(this)
         reloadPreferences()
         setupOverlayWindow()
+        setupTouchSensorWindow()
         scheduleScan(delayMs = 250L)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
 
-        // When OCR Game Mode is running, ScreenCaptureOcrService controls the overlay
-        if (ScreenCaptureOcrService.isRunning) return
-
         val pkg = event.packageName?.toString() ?: ""
+
+        // When OCR Game Mode is active, AccessibilityService only notifies OCR of window changes
+        if (ScreenCaptureOcrService.isRunning) {
+            if (pkg == packageName) {
+                overlayView?.clear()
+                ScreenCaptureOcrService.notifyOwnAppForeground(true)
+            } else {
+                ScreenCaptureOcrService.notifyOwnAppForeground(false)
+                if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                    ScreenCaptureOcrService.notifyUserTap()
+                }
+            }
+            return
+        }
+
         if (pkg == packageName) {
             overlayView?.clear()
             return
@@ -99,6 +164,7 @@ class ScreenTranslateAccessibilityService :
 
     override fun onDestroy() {
         super.onDestroy()
+        isConnected = false
         if (instanceRef?.get() === this) {
             instanceRef = null
         }
@@ -106,6 +172,7 @@ class ScreenTranslateAccessibilityService :
         scanJob?.cancel()
         serviceScope.cancel()
         translationManager.close()
+        removeTouchSensorWindow()
         removeOverlayWindow()
     }
 
@@ -174,6 +241,46 @@ class ScreenTranslateAccessibilityService :
         }
     }
 
+    @SuppressLint("ClickableViewAccessibility")
+    private fun setupTouchSensorWindow() {
+        if (touchSensorView != null) return
+        val wm = windowManager ?: (getSystemService(WINDOW_SERVICE) as WindowManager)
+        windowManager = wm
+
+        val sensor = View(this).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            setOnTouchListener { _, event ->
+                if (event.action == MotionEvent.ACTION_OUTSIDE && ScreenCaptureOcrService.isRunning) {
+                    ScreenCaptureOcrService.notifyUserTap()
+                }
+                false
+            }
+        }
+
+        val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+            WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+
+        val params = WindowManager.LayoutParams(
+            1,
+            1,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            flags,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 0
+            y = 0
+        }
+
+        try {
+            wm.addView(sensor, params)
+            touchSensorView = sensor
+        } catch (_: Exception) {
+            touchSensorView = null
+        }
+    }
+
     private fun removeOverlayWindow() {
         val view = overlayView ?: return
         try {
@@ -181,6 +288,15 @@ class ScreenTranslateAccessibilityService :
         } catch (_: Exception) {
         }
         overlayView = null
+    }
+
+    private fun removeTouchSensorWindow() {
+        val view = touchSensorView ?: return
+        try {
+            windowManager?.removeView(view)
+        } catch (_: Exception) {
+        }
+        touchSensorView = null
     }
 
     private fun scheduleScan(delayMs: Long) {

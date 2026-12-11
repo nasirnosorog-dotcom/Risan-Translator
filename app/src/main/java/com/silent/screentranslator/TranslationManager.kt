@@ -9,6 +9,7 @@ import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.Translator
 import com.google.mlkit.nl.translate.TranslatorOptions
 import kotlinx.coroutines.suspendCancellableCoroutine
+import java.util.ArrayDeque
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -17,6 +18,8 @@ data class LangItem(val code: String, val label: String)
 class TranslationManager {
 
     companion object {
+        private const val MAX_RECENT_TRANSLATIONS = 80
+
         val SUPPORTED_LANGUAGES = listOf(
             LangItem(TranslateLanguage.ENGLISH, "Английский (EN)"),
             LangItem(TranslateLanguage.RUSSIAN, "Русский (RU)"),
@@ -37,6 +40,9 @@ class TranslationManager {
     private var modelReady: Boolean = false
 
     private val cache = LruCache<String, String>(800)
+    private val recentLock = Any()
+    private val recentQueue = ArrayDeque<String>(MAX_RECENT_TRANSLATIONS)
+    private val recentSet = HashSet<String>(MAX_RECENT_TRANSLATIONS)
 
     @Synchronized
     fun configure(sourceLang: String, targetLang: String) {
@@ -48,6 +54,10 @@ class TranslationManager {
         currentTarget = targetLang
         modelReady = false
         cache.evictAll()
+        synchronized(recentLock) {
+            recentQueue.clear()
+            recentSet.clear()
+        }
 
         if (sourceLang == targetLang) {
             translator = null
@@ -101,50 +111,41 @@ class TranslationManager {
         return isDownloaded(srcModel) && isDownloaded(tgtModel)
     }
 
-    fun shouldTranslate(rawText: String): Boolean {
-        val text = rawText.trim()
-        if (text.length < 2) return false
-        if (currentSource == currentTarget) return false
-
-        var letterCount = 0
-        var cyrillicCount = 0
-        var cjkOrKanaCount = 0
-
-        for (ch in text) {
-            if (ch.isLetter()) {
-                letterCount++
-                val code = ch.code
-                if (code in 0x0400..0x04FF) cyrillicCount++
-                if (code in 0x3040..0x30FF || code in 0x4E00..0x9FFF || code in 0xAC00..0xD7AF) {
-                    cjkOrKanaCount++
+    private fun recordRecentTranslation(translated: String) {
+        val norm = TextFilter.sanitizeOcrText(translated).lowercase()
+        if (norm.isEmpty()) return
+        synchronized(recentLock) {
+            if (recentSet.add(norm)) {
+                recentQueue.addLast(norm)
+                while (recentQueue.size > MAX_RECENT_TRANSLATIONS) {
+                    val oldest = recentQueue.removeFirst()
+                    recentSet.remove(oldest)
                 }
             }
         }
+    }
 
-        if (letterCount < 2) return false
+    private fun getRecentSnapshot(): Set<String> = synchronized(recentLock) {
+        if (recentSet.isEmpty()) emptySet() else HashSet(recentSet)
+    }
 
-        if (currentTarget == TranslateLanguage.RUSSIAN &&
-            cyrillicCount.toFloat() / letterCount > 0.65f
-        ) {
-            return false
-        }
-
-        if ((currentSource == TranslateLanguage.JAPANESE ||
-                currentSource == TranslateLanguage.CHINESE ||
-                currentSource == TranslateLanguage.KOREAN) &&
-            cjkOrKanaCount == 0
-        ) {
-            return false
-        }
-
-        return true
+    fun shouldTranslate(rawText: String): Boolean {
+        return TextFilter.shouldTranslate(
+            rawText = rawText,
+            sourceLang = currentSource,
+            targetLang = currentTarget,
+            recentTranslations = getRecentSnapshot()
+        )
     }
 
     suspend fun translate(text: String): String? {
-        val trimmed = text.replace(Regex("\\s+"), " ").trim()
+        val trimmed = TextFilter.sanitizeOcrText(text)
         if (!shouldTranslate(trimmed)) return null
 
-        cache.get(trimmed)?.let { return it }
+        cache.get(trimmed)?.let { cached ->
+            recordRecentTranslation(cached)
+            return cached
+        }
 
         val client = translator ?: return null
         if (!modelReady) {
@@ -162,9 +163,10 @@ class TranslationManager {
                         if (cont.isActive) cont.resumeWithException(e)
                     }
             }
-            val cleanResult = result.trim()
-            if (cleanResult.isNotEmpty() && !cleanResult.equals(trimmed, ignoreCase = true)) {
+            val cleanResult = TextFilter.sanitizeOcrText(result)
+            if (TextFilter.isValidTranslationOutput(trimmed, cleanResult)) {
                 cache.put(trimmed, cleanResult)
+                recordRecentTranslation(cleanResult)
                 cleanResult
             } else {
                 null
@@ -178,5 +180,9 @@ class TranslationManager {
         translator?.close()
         translator = null
         cache.evictAll()
+        synchronized(recentLock) {
+            recentQueue.clear()
+            recentSet.clear()
+        }
     }
 }

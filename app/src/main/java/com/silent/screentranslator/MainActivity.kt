@@ -38,6 +38,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var tvOcrStatus: TextView
     private lateinit var btnToggleOcr: MaterialButton
+    private lateinit var switchAutoScan: MaterialSwitch
     private lateinit var tvServiceStatus: TextView
     private lateinit var btnOpenAccessibility: MaterialButton
     private lateinit var btnBattery: MaterialButton
@@ -80,6 +81,7 @@ class MainActivity : AppCompatActivity() {
 
         tvOcrStatus = findViewById(R.id.tvOcrStatus)
         btnToggleOcr = findViewById(R.id.btnToggleOcr)
+        switchAutoScan = findViewById(R.id.switchAutoScan)
         tvServiceStatus = findViewById(R.id.tvServiceStatus)
         btnOpenAccessibility = findViewById(R.id.btnOpenAccessibility)
         btnBattery = findViewById(R.id.btnBattery)
@@ -99,9 +101,15 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        ScreenCaptureOcrService.onStatusChanged = { refreshOcrStatus() }
         refreshServiceStatus()
         refreshOcrStatus()
         refreshModelStatus()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        ScreenCaptureOcrService.onStatusChanged = null
     }
 
     override fun onDestroy() {
@@ -142,6 +150,11 @@ class MainActivity : AppCompatActivity() {
 
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             mediaProjectionLauncher.launch(mpm.createScreenCaptureIntent())
+        }
+
+        switchAutoScan.isChecked = Prefs.isAutoScanEnabled(this)
+        switchAutoScan.setOnCheckedChangeListener { _, isChecked ->
+            Prefs.setAutoScanEnabled(this, isChecked)
         }
 
         btnOpenAccessibility.setOnClickListener {
@@ -288,11 +301,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun isAccessibilityServiceEnabled(): Boolean {
+        if (ScreenTranslateAccessibilityService.isConnected) return true
         val am = getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
         val enabledServices = am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
         return enabledServices.any {
             it.resolveInfo.serviceInfo.packageName == packageName &&
-                it.resolveInfo.serviceInfo.name == ScreenTranslateAccessibilityService::class.java.name
+                it.resolveInfo.serviceInfo.name.endsWith("ScreenTranslateAccessibilityService")
         }
     }
 }

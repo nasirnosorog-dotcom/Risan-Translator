@@ -7,6 +7,7 @@ import com.google.mlkit.nl.translate.TranslateLanguage
 object Prefs {
     const val FILE_NAME = "silent_translator_prefs"
     const val KEY_ENABLED = "enabled"
+    const val KEY_AUTO_SCAN = "auto_scan"
     const val KEY_SOURCE_LANG = "source_lang"
     const val KEY_TARGET_LANG = "target_lang"
     const val KEY_OPACITY_PERCENT = "opacity_percent"
@@ -21,6 +22,13 @@ object Prefs {
 
     fun setEnabled(context: Context, enabled: Boolean) {
         get(context).edit().putBoolean(KEY_ENABLED, enabled).apply()
+    }
+
+    fun isAutoScanEnabled(context: Context): Boolean =
+        get(context).getBoolean(KEY_AUTO_SCAN, true)
+
+    fun setAutoScanEnabled(context: Context, enabled: Boolean) {
+        get(context).edit().putBoolean(KEY_AUTO_SCAN, enabled).apply()
     }
 
     fun getSourceLang(context: Context): String =
